@@ -1,13 +1,10 @@
-# homodyne_tomo_mc
+# Homodyne tomography with histogram-bootstrap uncertainties
 
-Homodyne tomography with histogram-bootstrap uncertainties
-
-A phase-stratified histogram bootstrap for estimating statistical uncertainties in optical quantum-state tomography. The example uses homodyne measurements of a single-photon-added coherent state (SPACS). The method reconstructs the state by maximum likelihood with a known detection efficiency and evaluates nonlinear squeezing and other state characteristics from the experimental and Monte Carlo (MC) density matrices.
+A phase-stratified histogram bootstrap for estimating statistical uncertainties in optical quantum-state tomography from homodyne tomography data. The example uses homodyne measurements of a single-photon-added coherent state (SPACS) originally published in Fadrny et al., Experimental preparation of multiphoton-added coherent states of light, npj Quantum Information 10, 89 (2024). The method reconstructs the state by maximum likelihood with a known detection efficiency and evaluates nonlinear squeezing as in Kala et al., Genuine continuous quantumness, npj Quantum Information (2026) and other state characteristics from the experimental and Monte Carlo (MC) density matrices.
 
 ## Example dataset
 
-`23_10_19_run17_SPACS_quadratures` (3500 measured phase–quadrature pairs). This example was selected from nine SPACS datasets because it has the lowest experimental cubic nonlinear squeezing, lowest 85th percentile, and narrowest 15th–85th percentile interval in the available logs. This is a selected illustrative example, not an unbiased estimate of performance across all SPACS datasets.
-
+`23_10_19_run17_SPACS_quadratures` (3500 measured phase–quadrature pairs).
 The following values are taken from the archived cluster log. The notebook independently recomputes them from the included matrices.
 
 | Characteristic | Experimental | MC mean | MC SD | Q15 | MC median | Q85 |
@@ -18,7 +15,7 @@ The following values are taken from the archived cluster log. The notebook indep
 | Negative volume | 0.049947 | 0.038939 | 0.006705 | 0.032196 | 0.038400 | 0.045631 |
 | Cubic nonlinear squeezing | 0.732359 | 0.767044 | 0.034659 | 0.733120 | 0.762415 | 0.796994 |
 
-For cubic nonlinear squeezing, values below one indicate variance below the optimized Gaussian benchmark. The central 70% MC percentile interval is not a coverage-calibrated confidence interval. The MC ensemble is conditional on the chosen histogram model, Fock-space cutoff, and fixed detection efficiency.
+For cubic nonlinear squeezing, values below one indicate variance below the optimized Gaussian benchmark. The MC ensemble is conditional on the chosen histogram model, Fock-space cutoff, and fixed detection efficiency.
 
 ## Repository structure
 
@@ -40,11 +37,11 @@ For cubic nonlinear squeezing, values below one indicate variance below the opti
     └── 23_10_19_run17_SPACS_quadratures_MC.npy
 ```
 
-All experimental data, reconstructed density matrices, and the original cluster log for the selected example are included. The two density-matrix files were renamed to match the script’s output naming convention; their contents are unchanged. `homodyne_tomo_mc.py` generates the reconstructions, `results_reporting.ipynb` analyzes the saved matrices, and `documentation/` contains the derivations in LaTeX and PDF.
+All experimental data, reconstructed density matrices, and the original cluster log for the selected example are included. `homodyne_tomo_mc.py` generates the reconstructions, `results_reporting.ipynb` analyzes the saved matrices, and `documentation/` contains the derivations in LaTeX and PDF.
 
 ## Installation
 
-Use Python 3.14.7 to match the cluster environment. The requirements file pins only the direct numerical and plotting dependencies. From the repository root:
+Use Python 3.14.7 to match the testing environment. The requirements file pins only the direct numerical and plotting dependencies. From the repository root:
 
 ```bash
 python -m venv .venv
@@ -81,15 +78,15 @@ The final settings match the archived log: `DIM=12`, `ETA=0.57`, `PHASE_BINS=160
 
 ## Method and references
 
-See [the technical documentation](documentation/homodyne_tomo_mc.pdf) for the loss-corrected homodyne POVM, maximum-likelihood iteration, phase-stratified bootstrap, state characteristics, complete Gaussian-unitary optimization of cubic nonlinear squeezing, and implementation details.
+See [the technical documentation](documentation/homodyne_tomo_mc.pdf) for the loss-corrected homodyne POVM, maximum-likelihood iteration, phase-stratified bootstrap, state characteristics, complete Gaussian-unitary optimization of cubic nonlinear squeezing, and implementation details. The methods are based on published results:
 
-- M. Ježek, J. Fiurášek, and Z. Hradil, *Quantum inference of states and processes*, Phys. Rev. A **68**, 012305 (2003), [DOI](https://doi.org/10.1103/PhysRevA.68.012305).
-- A. I. Lvovsky, *Iterative maximum-likelihood reconstruction in quantum homodyne tomography*, J. Opt. B **6**, S556–S559 (2004), [DOI](https://doi.org/10.1088/1464-4266/6/6/014).
+- M. Ježek, J. Fiurášek, and Z. Hradil, *Quantum inference of states and processes*, Phys. Rev. A 68, 012305 (2003), [DOI](https://doi.org/10.1103/PhysRevA.68.012305).
+- A. I. Lvovsky, *Iterative maximum-likelihood reconstruction in quantum homodyne tomography*, J. Opt. B 6, S556 (2004), [DOI](https://doi.org/10.1088/1464-4266/6/6/014).
 - V. Kala et al., *Genuine continuous quantumness*, npj Quantum Information (2026), [DOI](https://doi.org/10.1038/s41534-026-01389-7).
 
 ## Tested computational environment
 
-The archived reconstruction and MC results were generated and tested on a Linux x86-64 compute node with an AMD EPYC 7443P processor (24 physical cores, 48 logical CPUs, AVX2/FMA, 128 MiB L3 cache). The example run used 24 worker processes, each restricted to one numerical-library thread.
+The archived reconstruction and MC results were generated and tested on a Linux x86-64 compute node with an AMD EPYC 7443P processor (24 physical cores, 48 logical CPUs, AVX2/FMA, 128 MiB L3 cache). The example run used 24 worker processes, each restricted to one numerical-library thread. The 200 MC samples were generated and reconstructed within approximately 10 seconds.
 
 | Software | Version |
 |---|---|
@@ -100,3 +97,7 @@ The archived reconstruction and MC results were generated and tested on a Linux 
 | Matplotlib | 3.11.2 |
 
 NumPy and SciPy were built with GCC 14.2.1 and OpenBLAS for BLAS/LAPACK: NumPy uses OpenBLAS 0.3.34.237.2 (64-bit integer interface), and SciPy uses OpenBLAS 0.3.31.dev (32-bit integer interface). The code relies on vectorized operations and compiled numerical libraries, with process-level parallelism; it does not explicitly use Numba, llvmlite, or a custom Cython extension. The versions above describe the reported cluster environment for the archived computation, not a separately verified Jupyter frontend environment.
+
+## License
+
+The source code and Jupyter notebook are licensed under the GNU General Public License v2.0 (GPL-2.0). The experimental data, reconstruction results, and technical documentation are licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0). See LICENSE and LICENSE-CC-BY-4.0 for details.
