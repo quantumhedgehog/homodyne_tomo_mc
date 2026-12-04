@@ -1,0 +1,681 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=24mm,headheight=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,mathtools,bm,booktabs,tabularx,array}
+\usepackage{xcolor,hyperref,fancyhdr,listings}
+\definecolor{navy}{HTML}{183B55}
+\definecolor{codebg}{HTML}{F3F6F8}
+\hypersetup{colorlinks=true,bookmarksdepth=2,linkcolor=navy,citecolor=navy,urlcolor=navy,pdftitle={Phase-stratified histogram bootstrap of homodyne quadratures}}
+\pagestyle{fancy}
+\fancyhf{}\lhead{\small Homodyne tomography}\rhead{\small Technical documentation}\cfoot{\thepage}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\setcounter{tocdepth}{1}
+\allowdisplaybreaks[1]
+\lstset{language=Python,basicstyle=\small\ttfamily,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{codebg},breaklines=true,showstringspaces=false,columns=fullflexible,keepspaces=true,aboveskip=7pt,belowskip=7pt}
+\newcommand{\tr}{\operatorname{Tr}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\id}{\mathbb I}
+\newcommand{\ket}[1]{|#1\rangle}
+\newcommand{\bra}[1]{\langle #1|}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\begin{document}
+{\color{navy}\rule{\linewidth}{1.2pt}}
+\vspace{5mm}
+{\huge\bfseries Phase-stratified histogram bootstrap\\[2mm] of homodyne quadratures\par}
+\vspace{3mm}
+{\large Loss-corrected maximum-likelihood tomography, cubic nonlinear squeezing, and Monte Carlo uncertainty estimation\par}
+\vspace{4mm}
+{\small Technical documentation \hfill 4 December 2026\par}
+\vspace{2mm}
+\hrule
+\vspace{3mm}
+This document describes the final implementation of homodyne tomography data reconstruction and histogram bootstrap Monte-Carlo simulation, supplied as \code{homodyne_tomo_mc.py}. It specifies the mathematical model, numerical algorithms, data flow, statistical quantities, and CPU implementation. All settings and function names refer to this source file. The derivations below explain its implemented formulas; they do not introduce additional reconstruction or sampling procedures.
+
+The method reconstructs the density matrix from the original, unbinned homodyne measurements. It then generates independent synthetic datasets from phase-dependent histograms and reconstructs each dataset with the same loss-corrected maximum-likelihood algorithm. Five state characteristics are evaluated for every reconstructed density matrix, including cubic nonlinear squeezing optimized over all single-mode Gaussian unitaries. Statistical uncertainties are summarized by Monte Carlo standard deviations and the 15th and 85th percentiles.
+\tableofcontents
+\clearpage
+\section{Data, configuration, and workflow}
+The input is a real NumPy array with shape $(N,2)$, where the first column is the local-oscillator phase in radians and the second is the measured quadrature:
+\begin{equation}
+ \mathcal D=\{(\theta_i,x_i): i=1,\ldots,N\}.
+\end{equation}
+The number $N$ is inferred from each file. The code requires at least two rows, finite real values and a nonzero phase range. It converts the data to \code{float64}. No quadrature calibration, phase unwrapping, normalization of measured samples, or additional noise injection is performed. The physical units of the quadratures must already be consistent with Sec.~\ref{sec:povm}.
+
+Each input file is processed independently in the following sequence. First, the phase-dependent histogram model is constructed once. The experimental state is reconstructed from all original pairs $(\theta_i,x_i)$ and analyzed. The experimental matrix is saved. Next, $B$ synthetic datasets are generated from the histogram model; the corresponding reconstructions and state analyses are distributed among independent worker processes. Finally, the MC matrices are saved, and the statistical summaries and convergence diagnostics are written to the log. There is no separate reconstruction of the experiment after phase binning.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Settings in the supplied final implementation.}\label{tab:settings}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Parameter & Value & Meaning\\\midrule
+\code{N_MC} & 200 & Number $B$ of MC datasets per input file.\\
+\code{N_WORKERS} & 24 & Maximum number of worker processes.\\
+\code{SEED} & 123 & Random generator seed, reset per file.\\
+\code{PHASE_BINS} & 160 & Number $M$ of equal-width phase intervals.\\
+\code{QUADRATURE_BINS} & \code{"auto"} & Automatic per-phase-bin selection, or a positive integer.\\
+\code{DIM} & 12 & Fock-space dimension $d$ (levels 0--11).\\
+\code{ETA} & 0.57 & Fixed intensity transmission / detection efficiency $\eta$.\\
+\code{EPS} & $10^{-16}$ & Squared Frobenius stopping tolerance.\\
+\code{MAX_ITER} & $10^8$ & Maximum number of ML updates (integer).\\
+\code{W_MIN}, \code{W_MAX} & $-6,6$ & Wigner-grid bounds on both axes.\\
+\code{W_POINTS} & 601 & Points per Wigner-grid axis.\\
+\code{CUBIC_ANGLE_POINTS} & 1440 & Initial full-period rotation search.\\
+\code{CUBIC_XTOL} & $10^{-12}$ & Requested absolute angular optimization tolerance.\\
+\code{Q_LOW}, \code{Q_HIGH} & $0.15,0.85$ & Lower and upper MC quantiles.\\
+\code{PHYSICAL_TOL} & $10^{-10}$ & Tolerance for positivity and unit trace.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The default setting \code{DATA_FILES = None} processes all \code{*.npy} files in \code{./data} in sorted order. A list of filenames can be supplied instead. The directory \code{./results} is created if needed. The phase-bin count may be adjusted for other datasets (the source comments suggest 120 for TPACS and 3PACS); the program does not choose it automatically based on the state type or sample size.
+
+\section{Homodyne measurement operators}\label{sec:povm}
+\subsection{Quadratures and phase convention}
+We use dimensionless canonical quadratures with $\hbar=1$,
+\begin{equation}
+ \hat x=\frac{\hat a+\hat a^\dagger}{\sqrt2},\qquad
+ \hat p=\frac{\hat a-\hat a^\dagger}{i\sqrt2},\qquad
+ [\hat x,\hat p]=i.
+\end{equation}
+The vacuum has variance $1/2$ in either quadrature. The homodyne observable at phase $\theta$ is
+\begin{equation}
+ \hat X_\theta=\hat x\cos\theta+\hat p\sin\theta
+ =\frac{\hat a e^{-i\theta}+\hat a^\dagger e^{i\theta}}{\sqrt2}
+ =e^{i\theta\hat n}\hat x e^{-i\theta\hat n},
+ \qquad \hat n=\hat a^\dagger\hat a.
+\end{equation}
+Its generalized eigenstate is $\ket{\theta,x}=e^{i\theta\hat n}\ket{x}$, with $\langle m|\theta,x\rangle=e^{im\theta}h_m(x)$. The ideal POVM density, $\Pi(\theta,x)=\ket{\theta,x}\bra{\theta,x}$, therefore has elements
+\begin{equation}\label{eq:ideal}
+ \boxed{\Pi_{mn}(\theta,x)=e^{i(m-n)\theta}h_m(x)h_n(x).}
+\end{equation}
+Here $m$ denotes the row and $n$ the column index. This is the phase convention in the final code and in Lvovsky's homodyne tomography formulation \cite{lvovsky}. Lvovsky uses quadratures with vacuum variance $1/4$; the corresponding eigenfunctions and probability densities must be rescaled to our convention, $x=\sqrt2\,x_{\mathrm L}$ and $p(x)=p_{\mathrm L}(x/\sqrt2)/\sqrt2$.
+
+The Fock-space truncation is represented by $P_d=\sum_{n=0}^{d-1}\ket n\bra n$. The unknown state is assumed supported in this space. The ideal measurement operator used in computations is the compression $P_d\Pi P_d$; it is a POVM density, not a normalized finite-dimensional projector. At a fixed phase, $\int_{\mathbb R}P_d\Pi(\theta,x)P_d\dd x=\id_d$.
+
+\subsection{Normalized Hermite functions}
+The real Fock wavefunctions are
+\begin{equation}
+ h_n(x)=\frac{H_n(x)e^{-x^2/2}}{\pi^{1/4}\sqrt{2^n n!}},
+ \qquad \int_{\mathbb R}h_m(x)h_n(x)\dd x=\delta_{mn},
+\end{equation}
+where $H_n$ are the physicists' Hermite polynomials. Using $H_n=2xH_{n-1}-2(n-1)H_{n-2}$ gives the normalized recurrence
+\begin{align}
+ h_0(x)&=\pi^{-1/4}e^{-x^2/2}, & h_1(x)&=\sqrt2\,x h_0(x),\\
+ h_n(x)&=\sqrt{\frac{2}{n}}x h_{n-1}(x)
+     -\sqrt{\frac{n-1}{n}}h_{n-2}(x), && n\geq2.
+\end{align}
+The function \code{projectors(theta, x)} evaluates this recurrence for all samples simultaneously in a real array of shape $(N,d)$. The loop is over Fock levels only. It avoids explicit evaluation of large Hermite polynomials and factorials, and evaluates the functions at the actual sample coordinates.
+
+\subsection{Detection loss and the effective POVM}
+The inefficiency of the detection system is modeled as a pure-loss channel $\mathcal E_\eta$, equivalent to a beam splitter of intensity transmission $\eta$ with vacuum in the unused input port \cite{lvovsky}. Its Kraus operators on the truncated Fock space are
+\begin{equation}
+ K_k=\sum_{n=k}^{d-1} c_{nk}\ket{n-k}\bra n,
+ \qquad c_{nk}=\sqrt{\binom nk}\eta^{(n-k)/2}(1-\eta)^{k/2},
+\end{equation}
+with $k=0,\ldots,d-1$. The index $k$ counts the lost photons. The binomial theorem gives $\sum_kK_k^\dagger K_k=\id_d$, so $\mathcal E_\eta(\rho)=\sum_kK_k\rho K_k^\dagger$ preserves trace. Equivalently, the transmitted matrix is given by the generalized Bernoulli transformation
+\begin{equation}
+ [\mathcal E_\eta(\rho)]_{mn}=\sum_{k=0}^{d-1-\max(m,n)}
+ c_{m+k,k}c_{n+k,k}\rho_{m+k,n+k}.
+\end{equation}
+Rather than inverting this transformation after reconstruction, the loss is included directly in the measurement model. By cyclicity of the trace,
+\begin{align}
+ p_\eta(x\mid\theta,\rho)
+ &=\tr[\mathcal E_\eta(\rho)\Pi(\theta,x)]
+ =\tr[\rho\Pi_\eta(\theta,x)],\\
+ \Pi_\eta(\theta,x)&=\mathcal E_\eta^\dagger(\Pi(\theta,x))
+ =\sum_k K_k^\dagger\Pi(\theta,x)K_k.
+\end{align}
+Using Eq.~\eqref{eq:ideal} yields the explicit formula implemented in the script:
+\begin{equation}\label{eq:loss}
+\boxed{\begin{aligned}
+ [\Pi_\eta(\theta,x)]_{mn}
+ &=e^{i(m-n)\theta}\sum_{k=0}^{\min(m,n)}L_{kmn}h_{m-k}(x)h_{n-k}(x),\\
+ L_{kmn}&=\sqrt{\binom mk\binom nk}\,\eta^{(m+n)/2-k}(1-\eta)^k.
+\end{aligned}}
+\end{equation}
+The phase is independent of $k$ because the two Fock indices are shifted by the same number. The coefficients $L_{kmn}$ are real and independent of the measurement coordinates. They are precomputed in \code{make_loss_coefficients()} as the array \code{LOSS} of shape $(d,d,d)$, with entries zero for $k>\min(m,n)$. The function \code{projectors()} accumulates the real outer products for each lost-photon number and then applies the complex phase factor by broadcasting:
+\begin{lstlisting}
+for k in range(DIM):
+    v[:, k:, k:] += (h[:, :DIM-k, None]*h[:, None, :DIM-k]
+                      * LOSS[k, k:, k:])
+return v*np.exp(1j*theta[:, None, None]*
+                (DIAG[:, None]-DIAG[None, :]))
+\end{lstlisting}
+The output has shape $(N,d,d)$ and type \code{complex128}. Each operator is positive semidefinite because it is a sum of positive Kraus-transformed operators; the measurement is complete at each phase because the dual loss channel is unital. For $\eta=1$, Eq.~\eqref{eq:loss} reduces to the ideal expression. For $\eta<1$, the operators are generally not rank one.
+
+The function evaluates the POVM density pointwise for every sample, including each new MC quadrature. It does not use a quadrature lookup table, interpolation, histogram-integrated operators or rounded quadrature values. There is no phase wrapping. The loss model describes attenuation of the input state, with the detected quadrature scale unchanged. The reconstructed $\rho$ describes the state before the modeled loss. The histograms, in contrast, are constructed from the already measured quadratures; they represent the detected distribution, and no new loss or noise is applied to the sampled values.
+
+\section{Maximum-likelihood reconstruction}\label{sec:ml}
+\subsection{Likelihood and extremal equation}
+For a dataset of $N$ independent measurements, conditional on their recorded phases, define $E_i=\Pi_\eta(\theta_i,x_i)$ and $p_i(\rho)=\tr(\rho E_i)$. These are probability densities with respect to the quadrature coordinate, not probabilities of individual continuous outcomes. The log-likelihood and the constrained estimation problem are
+\begin{equation}
+ \ell(\rho)=\sum_{i=1}^{N}\ln p_i(\rho),\qquad
+ \rho_{\mathrm{ML}}=\arg\max_{\rho\succeq0,\;\tr\rho=1}\ell(\rho).
+\end{equation}
+The gradient in the real vector space of Hermitian matrices is
+\begin{equation}\label{eq:R}
+ R(\rho)=\sum_{i=1}^N\frac{E_i}{p_i(\rho)},
+ \qquad \delta\ell=\tr[R(\rho)\delta\rho],
+ \qquad \tr[R(\rho)\rho]=N.
+\end{equation}
+Concavity of the log-likelihood follows from the concavity of $\ln$ and the linearity of $p_i$ in $\rho$. At an optimum the first-order conditions are
+\begin{equation}
+ R(\rho_{\rm ML})\preceq N\id_d,\qquad
+ R(\rho_{\rm ML})\rho_{\rm ML}=N\rho_{\rm ML}.
+\end{equation}
+Indeed, the directional derivative from the optimum towards any density matrix cannot be positive, which bounds every eigenvalue of $R$ by $N$; equality holds on the support of $\rho_{\rm ML}$. This gives the extremal relation $R\rho_{\rm ML}R=N^2\rho_{\rm ML}$ underlying the iterative algorithm of Je\v zek, Fiur\'a\v sek and Hradil \cite{jezek} and its homodyne implementation by Lvovsky \cite{lvovsky}. Normalizing $R$ by $N$ instead would not change the normalized iteration.
+
+\subsection{The normalized \texorpdfstring{$R\rho R$}{R-rho-R} iteration}
+The function \code{reconstruct()} starts from the maximally mixed matrix, $\rho^{(0)}=\id_d/d$. With $R_t=R(\rho^{(t)})$, it uses
+\begin{equation}\label{eq:iteration}
+ \boxed{\rho^{(t+1)}=\frac{R_t\rho^{(t)}R_t}{\tr[R_t\rho^{(t)}R_t]}.}
+\end{equation}
+This update preserves positivity in exact arithmetic because it is a congruence with Hermitian $R_t$, followed by division by a positive trace. The code additionally replaces the result by $(\rho^{(t+1)}+\rho^{(t+1)\dagger})/2$ to suppress numerical non-Hermiticity. It does not clip eigenvalues, project onto a low-rank manifold, use entropy regularization, or use a diluted update. No MC realization is initialized from the experimental estimate; every reconstruction starts independently from $\id_d/d$.
+
+The same $d$, $\eta$, stopping criterion and update rule are applied to the original and synthetic datasets. The unbinned likelihood is used even when the input to the reconstruction is a synthetic dataset with repeated bin-center phases.
+
+\subsection{Orthonormal Hermitian coordinates and vectorized likelihood}\label{sec:pack}
+The space of $d\times d$ Hermitian matrices has $d^2$ real dimensions. For a Hermitian matrix $H$, define the real map used by \code{pack()}:
+\begin{equation}
+ \bm v(H)=\bigl((H_{mm})_{m=0}^{d-1},\ (\sqrt2\,\mathrm{Re}\,H_{mn})_{m<n},\
+ (\sqrt2\,\mathrm{Im}\,H_{mn})_{m<n}\bigr)^T.
+\end{equation}
+The upper-triangular entries follow the order from \code{np.triu_indices(DIM, 1)}. For Hermitian $H,G$,
+\begin{align}
+ \tr(HG)&=\sum_mH_{mm}G_{mm}+2\sum_{m<n}\mathrm{Re}(H_{mn}G_{mn}^*)\\
+ &=\bm v(H)^T\bm v(G).
+\end{align}
+Thus $\|H\|_F^2=\|\bm v(H)\|_2^2$. The inverse map \code{unpack()} restores the upper triangle by dividing its real and imaginary components by $\sqrt2$ and sets the lower triangle to their conjugates. This is an exact change of coordinates, not a restriction on coherence or rank.
+
+The measurement matrix $A\in\mathbb R^{N\times d^2}$ has rows $A_{i,:}=\bm v(E_i)^T$. It and its transpose are stored as contiguous arrays once per reconstruction. Consequently,
+\begin{equation}
+ \bm p=A\bm v(\rho),\qquad
+ \bm v(R)=A^T\begin{pmatrix}1/p_1&\cdots&1/p_N\end{pmatrix}^{T}.
+\end{equation}
+The central loop therefore reduces the probability calculation and gradient accumulation to two real matrix--vector products. The density matrix is unpacked only as needed for the $R\rho R$ multiplication; the matrix update is performed in complex arithmetic. The following excerpt shows the computational core:
+\begin{lstlisting}
+A = np.ascontiguousarray(pack(projectors(theta, x)))
+AT = np.ascontiguousarray(A.T)
+rho = np.eye(DIM, dtype=np.complex128)/DIM
+v = pack(rho)
+for steps in range(1, MAX_ITER+1):
+    prob = A @ v
+    # Check that all densities are finite and positive.
+    R = unpack(AT @ (1/prob))
+    r = R @ rho @ R
+    r /= np.trace(r)
+    r = (r+r.conj().T)/2
+    vnew = pack(r)
+    dist = float(np.sum((vnew-v)**2))
+    # Check that the distance is finite.
+    rho, v = r, vnew
+    if dist <= EPS:
+        break
+\end{lstlisting}
+The omitted exception checks and the post-iteration diagnostics are described in the next section. This representation preserves the trace inner product and all off-diagonal phase information, with no numerical approximation beyond ordinary floating-point arithmetic and the chosen Fock truncation.
+
+\section{Convergence and physicality checks}\label{sec:checks}
+\subsection{Stopping rule}
+The actual stopping rule is the squared Frobenius distance between two consecutive updates,
+\begin{equation}
+ D_t=\|\rho^{(t+1)}-\rho^{(t)}\|_F^2
+ =\|\bm v(\rho^{(t+1)})-\bm v(\rho^{(t)})\|_2^2\leq\epsilon.
+\end{equation}
+For \code{EPS = 1e-16}, the unsquared distance is at most $10^{-8}$. This is a threshold on the change between iterations, not a bound of $10^{-8}$ on the distance to the true ML solution. The maximum number of updates is $10^8$. If the tolerance is not reached within this limit, \code{reconstruct()} raises a \code{RuntimeError}. A nonfinite distance also triggers an exception.
+
+The undiluted $R\rho R$ update need not increase likelihood monotonically for every possible dataset \cite{diluted}. Its implementation is correct, but meeting the distance criterion alone does not certify likelihood optimality. The independent gradient-based diagnostic below is used to assess the remaining likelihood improvement.
+
+\subsection{Upper bound on the log-likelihood gap}
+After the last update, the script recomputes all densities and the operator $R$ at the final state. The concavity inequality for any admissible $\sigma$ is
+\begin{align}
+ \ell(\sigma)-\ell(\rho)
+ &\leq \tr[R(\rho)(\sigma-\rho)]\\
+ &\leq \lambda_{\max}(R(\rho))-N.
+\end{align}
+Setting $\sigma=\rho_{\rm ML}$ gives the gradient-based bound \cite{glancy}
+\begin{equation}\label{eq:gap}
+ 0\leq\ell(\rho_{\rm ML})-\ell(\rho)
+ \leq g(\rho)=\lambda_{\max}[R(\rho)]-N.
+\end{equation}
+This uses the total natural log-likelihood, not the per-sample average. It remains applicable when the ML state is on the boundary of the positive semidefinite cone. The program evaluates \code{max(0.0, eigvalsh(R)[-1]-len(x))}; zero clipping accommodates a small negative roundoff error. The bound is valid for the specified measurement model and dimension in exact arithmetic; the floating-point evaluation is not interval-certified. A small gap supports numerical optimality, but does not bound the statistical error or the error due to Fock truncation. No gap threshold is enforced and no extra updates are triggered by the gap.
+
+\subsection{Physicality and failure handling}
+During every update and at the final state, all $p_i$ must be strictly positive and finite. The final matrix must contain finite values and satisfy
+\begin{equation}
+ \lambda_{\min}(\rho)\geq-\tau,\qquad
+ |\tr\rho-1|\leq\tau,\qquad \tau=10^{-10}.
+\end{equation}
+Eigenvalues are obtained with \code{np.linalg.eigvalsh}, a Hermitian eigensolver. Hermiticity is enforced by construction and symmetrization, not checked by a separate tolerance test. The tolerance accepts very small roundoff-level violations; it does not repair the matrix. Failure raises an exception. All five final metrics must also be finite.
+
+For each reconstruction, the diagnostics tuple contains the number of ML updates, the final squared Frobenius distance, the log-likelihood gap bound, the final total log-likelihood $\sum_i\ln p_i$, the smallest eigenvalue, and the absolute trace error. The output shows each quantity for the raw experimental estimate and the minimum, median and maximum across the MC ensemble. Likelihood values for different synthetic datasets are descriptive; they are not likelihood-ratio tests against the experimental state. A worker failure is re-raised with its MC realization number, and the dataset processing fails instead of silently excluding that realization. A failed run may already have saved the experimental density matrix, but does not produce a new completed MC ensemble.
+
+\section{Phase-stratified histogram bootstrap}\label{sec:mc}
+\subsection{Phase binning}
+The histogram model estimates a separate conditional quadrature distribution for each occupied phase interval. In the actual implementation, the range is
+\begin{equation}
+ a=\min(0,\min_i\theta_i),\qquad c=\max_i\theta_i.
+\end{equation}
+In particular, for nonnegative phases the lower edge is zero even when the smallest measured phase is positive. Phases are not reduced modulo $2\pi$. For $M=\code{PHASE_BINS}$, the equally spaced edges and centers are
+\begin{equation}
+ \Delta\theta=\frac{c-a}{M},\qquad e_j=a+j\Delta\theta,\quad
+ \vartheta_j=\frac{e_j+e_{j+1}}2,\quad j=0,\ldots,M-1.
+\end{equation}
+The index set $I_j=\{i:e_j\leq\theta_i<e_{j+1}\}$ specifies the samples belonging to bin $j$; the last bin includes $c$. Let $n_j=|I_j|$. The code obtains labels with \code{np.digitize} followed by clipping to $[0,M-1]$, and counts with \code{np.bincount}. Empty phase bins are skipped. The occupancies need not be equal, and $\sum_j n_j=N$. For each original row $i\in I_j$, the corresponding synthetic phase is $\theta_i^*=\vartheta_j$. These labels are fixed across all MC realizations.
+
+The SPACS dataset (file \code{23_06_06_run12_quadratures.npy}) contains 4000 measurements. Its phase interval is $[0,7.04493134]$ rad. With $M=160$, the phase width is $0.04403082$ rad (approximately $2.52^\circ$), and each of the 160 bins contains exactly 25 measurements. This is a property of that dataset, not an assumption of the algorithm.
+
+\subsection{Quadrature histogram: fixed or automatic bin count}
+For every occupied phase bin, take the subset $\{x_i:i\in I_j\}$ with range $u_j=\min_{i\in I_j}x_i$ and $v_j=\max_{i\in I_j}x_i$. The function \code{np.histogram(x[idx], bins=QUADRATURE_BINS, density=True)} constructs a density histogram independently for this subset. The quadrature range, bin width and counts can differ between phase bins.
+
+With a positive integer \code{QUADRATURE_BINS = K}, the number of quadrature intervals is fixed at $K$ for every occupied phase bin. If $v_j>u_j$, their width is $\Delta x_j=(v_j-u_j)/K$. If all the quadratures in a phase bin are identical (including a single observation), NumPy ordinarily expands the range by 0.5 on either side of the common value; the integer mode then uses $K$ intervals in that expanded range. No range is explicitly passed to NumPy.
+
+With \code{QUADRATURE_BINS = "auto"}, NumPy chooses the number $K_j$ separately for each subset. The conventional automatic rule combines Sturges' and Freedman--Diaconis' widths \cite{numpyhist}:
+\begin{align}
+ K_{\mathrm S}^{\mathrm{raw}}&=1+\log_2 n_j,&
+ h_{\mathrm S}&=\frac{v_j-u_j}{1+\log_2 n_j},\\
+ \mathrm{IQR}_j&=q_{0.75}(x_{I_j})-q_{0.25}(x_{I_j}),&
+ h_{\mathrm{FD}}&=\frac{2\,\mathrm{IQR}_j}{n_j^{1/3}}.
+\end{align}
+In the usual implementation with nonzero range, the smaller positive width is selected and the number of intervals is rounded up to cover the full range:
+\begin{equation}
+ h_{\mathrm{auto}}=\begin{cases}
+ \min(h_{\mathrm S},h_{\mathrm{FD}}),&h_{\mathrm{FD}}>0,\\
+ h_{\mathrm S},&h_{\mathrm{FD}}=0,
+ \end{cases}\qquad K_j=\left\lceil\frac{v_j-u_j}{h_{\mathrm{auto}}}\right\rceil.
+\end{equation}
+NumPy returns equal-width edges, with actual width $(v_j-u_j)/K_j$; a constant subset normally gives a single interval over the expanded range in automatic mode. The precise heuristic is delegated to the installed NumPy version. Some newer releases also limit the Freedman--Diaconis width using a fraction of the square-root-rule width \cite{numpyimpl}; the script does not implement its own estimator. Record the NumPy version for reproducibility. For the SPACS example above, a direct evaluation with NumPy 2.3.5 gives $K_j=6,7,8,9,10$ in 127, 11, 10, 4 and 8 phase bins, respectively.
+
+Let $a_{jk}$ denote the actual returned quadrature edges, $k=0,\ldots,K_j$, and $w_{jk}=a_{j,k+1}-a_{jk}>0$. In the fixed-count mode $K_j=K$. Define $n_{jk}$ as the number of original quadratures in this interval; the last interval includes the rightmost edge. Then $\sum_k n_{jk}=n_j$. The normalized histogram density is
+\begin{equation}\label{eq:hist}
+ \widehat p_j(x)=\sum_{k=0}^{K_j-1}\frac{n_{jk}}{n_j w_{jk}}
+ \mathbf 1_{[a_{jk},a_{j,k+1})}(x),\qquad
+ \int\widehat p_j(x)\dd x=1.
+\end{equation}
+Although the implemented histogram intervals are equal width within a given phase bin, this formula also clarifies the difference between density height and probability mass. An empty quadrature interval has zero mass. Endpoint conventions are immaterial for continuous sampling. There is no extrapolation beyond the returned histogram edges.
+
+\subsection{Continuous sampling and synthetic datasets}
+For a synthetic observation in phase bin $j$, the procedure is equivalent to drawing an interval index $L$ with probabilities $\Pr(L=k)=n_{jk}/n_j$, followed by an independent uniform number $U\sim\mathcal U[0,1)$, yielding
+\begin{equation}
+ X^*=a_{jL}+w_{jL}U,\qquad X^*\sim\widehat p_j.
+\end{equation}
+This is sampling from a continuous piecewise-constant probability density, not resampling discrete experimental quadrature values or replacing them by bin centers. The actual implementation constructs SciPy \code{rv_histogram} objects once and uses their random sampling methods \cite{scipyhist}. The density flag is set to \code{True} both when constructing the histogram and when interpreting it as a distribution.
+
+The $b$th synthetic dataset, for $b=1,\ldots,B$, is
+\begin{equation}
+ \mathcal D_b^*=\{(\theta_i^*,X_{bi}^*):i=1,\ldots,N\},\qquad
+ X_{bi}^*\sim\widehat p_j\quad\text{for }i\in I_j.
+\end{equation}
+Conditionally on the experimental data, draws are independent, with $n_j$ draws from each occupied phase bin in every realization. The sample size and the phase-bin occupancy are exactly preserved. The phase assigned to every new quadrature is the bin center $\vartheta_j$, not its original measured phase and not a newly randomized phase. The array positions are maintained through $I_j$. All MC datasets share the same fitted histograms and binned phase array.
+
+\begin{lstlisting}
+edges = np.linspace(min(0.0, float(theta.min())),
+                    theta.max(), PHASE_BINS+1)
+labels = np.clip(np.digitize(theta, edges)-1, 0, PHASE_BINS-1)
+centers = (edges[:-1]+edges[1:])/2
+counts = np.bincount(labels, minlength=PHASE_BINS)
+groups = []
+for j in np.flatnonzero(counts):
+    idx = np.flatnonzero(labels == j)
+    hist, bin_edges = np.histogram(x[idx],
+        bins=QUADRATURE_BINS, density=True)
+    groups.append((idx, rv_histogram((hist, bin_edges), density=True)))
+# generate_samples():
+rng = np.random.default_rng(SEED)
+for k in range(N_MC):
+    xx = np.empty_like(x)
+    for idx, rv in groups:
+        xx[idx] = rv.rvs(size=len(idx), random_state=rng)
+    yield k, xx
+\end{lstlisting}
+The final two arrays returned by the histogram model (counts and edges) are used for reporting; its binned phase array \code{centers[labels]} is passed to the workers. The generator is created once per file with seed 123, and advances in realization order and increasing phase-bin order. Sampling is done in the parent process, so the sequence of synthetic datasets does not depend on the worker completion order. There is no state-dependent generating model fitted to $\rho_{\rm exp}$ and no artificial detector noise.
+
+If $\mathcal R$ denotes the reconstruction defined in Sec.~\ref{sec:ml}, the output matrices are
+\begin{equation}
+ \rho_{\rm exp}=\mathcal R(\mathcal D),\qquad
+ \rho_b^*=\mathcal R(\mathcal D_b^*).
+\end{equation}
+The only phase discretization used for reconstruction is the assignment of the MC phases to bin centers. Each synthetic quadrature is passed directly to the POVM recurrence. The histogram model and the finite-dimensional loss-corrected tomography define the statistical procedure; they do not reproduce arbitrary uncertainties in phase calibration, efficiency, or experimental drift. These parameters are held fixed.
+
+\section{State characteristics}
+For each matrix $\rho$ (experimental or MC), \code{metrics()} returns a vector of five real quantities in the order specified by \code{NAMES}. All refer to the reconstructed state before the modeled detection loss, and no loss correction is applied a second time.
+
+\subsection{Mean photon number and purity}
+The mean photon number and purity are
+\begin{equation}
+ \bar n=\tr(\rho\hat n)=\sum_{n=0}^{d-1}n\rho_{nn},\qquad
+ \gamma=\tr(\rho^2)=\sum_{m,n=0}^{d-1}|\rho_{mn}|^2.
+\end{equation}
+For a physical $d$-dimensional density matrix, $0\leq\bar n\leq d-1$ and $1/d\leq\gamma\leq1$. Purity is one for a pure state and $1/d$ for the maximally mixed state. The code evaluates these quantities with \code{np.arange(DIM) @ rho.diagonal().real} and \code{np.trace(rho @ rho).real}, respectively.
+
+\subsection{Wigner function, minimum and negative volume}
+In the quadrature convention of Sec.~\ref{sec:povm}, the Wigner function can be defined by
+\begin{equation}
+ W_\rho(x,p)=\frac1\pi\int_{-\infty}^{\infty}
+ e^{2ipy}\langle x-y|\rho|x+y\rangle\dd y,
+ \qquad \int_{\mathbb R^2}W_\rho(x,p)\dd x\dd p=1.
+\end{equation}
+The vacuum is $W_0(x,p)=\pi^{-1}e^{-x^2-p^2}$. The Wigner function is computed from the density matrix using QuTiP's Clenshaw method \cite{qutipwigner}. This evaluates the Fock-basis expansion using stable polynomial recurrences, rather than evaluating each density-matrix contribution with explicit large-order polynomials. The parameter $g=\sqrt2$ sets the conversion between phase-space coordinates and coherent amplitude, $\alpha=g(x+ip)/2=(x+ip)/\sqrt2$, consistent with $[\hat x,\hat p]=i$.
+
+The grid on both axes is
+\begin{equation}
+ x_i=p_i=-6+i\Delta,\quad i=0,\ldots,600,\qquad
+ \Delta=\frac{12}{600}=0.02.
+\end{equation}
+The 601-by-601 grid contains 361,201 points. QuTiP returns a real array, with its rows corresponding to momentum and columns to position. The reported minimum is the discrete minimum
+\begin{equation}
+ W_{\min}^{\rm grid}=\min_{i,j}W_\rho(x_i,p_j).
+\end{equation}
+This is not a continuous optimization over the entire phase space. A negative value certifies Wigner negativity for the reconstructed state, subject to reconstruction and numerical accuracy.
+
+The negative volume is defined without an extra factor of two:
+\begin{equation}
+ \mathcal N_W=\int_{\mathbb R^2}\max[-W_\rho(x,p),0]\dd x\dd p
+ =\frac12\left(\int_{\mathbb R^2}|W_\rho(x,p)|\dd x\dd p-1\right).
+\end{equation}
+The equality uses the normalized full-plane Wigner function. The implementation uses two successive composite trapezoidal integrations of the negative part, restricted to the square $[-6,6]^2$. Explicitly,
+\begin{equation}
+ \mathcal N_W^{\rm grid}=\Delta^2\sum_{i,j=0}^{600}t_i t_j
+ \max[-W_\rho(x_i,p_j),0],\qquad
+ t_0=t_{600}=\tfrac12,\quad t_i=1\ (0<i<600).
+\end{equation}
+No finite-grid renormalization is performed. Both Wigner quantities depend on the grid resolution and extent; this grid is completely independent of the quadrature histograms and the POVM evaluation. Wigner negativity is a sufficient witness of quantum non-Gaussianity (a convex mixture of Gaussian states has a nonnegative Wigner function), but its absence is not a general test for Gaussian mixtures.
+\begin{lstlisting}
+W = wigner(Qobj(rho), W_GRID, W_GRID,
+           g=np.sqrt(2), method="clenshaw")
+volume = trapezoid(trapezoid(np.maximum(-W, 0), W_GRID,
+                             axis=1), W_GRID)
+\end{lstlisting}
+The fifth characteristic, cubic nonlinear squeezing, is calculated directly from the density matrix and does not use this Wigner grid.
+
+\section{Cubic nonlinear squeezing}\label{sec:cubic}
+\subsection{Definition and Gaussian benchmark}
+Following Kala et al.\ \cite{kala}, consider the Hermitian cubic-phase-related observable
+\begin{equation}
+ O_z=\hat p+z\hat x^2,\qquad z\in\mathbb R\setminus\{0\},
+ \qquad \Var_\rho(O)=\tr(\rho O^2)-[\tr(\rho O)]^2.
+\end{equation}
+The variance describes noise transverse to a parabolic curve in phase space. The term cubic refers to the associated cubic phase operation; the measured observable itself is quadratic in the canonical operators. The Gaussian benchmark is the minimum variance over Gaussian states and their convex mixtures. With all Gaussian unitary operations allowed on the state, define
+\begin{equation}\label{eq:xi}
+ \xi_3(\rho)=\frac{\min_{U_G}\Var_{U_G\rho U_G^\dagger}(O_z)}{V_G(z)},
+ \qquad V_G(z)=\min_{\rho_G}\Var_{\rho_G}(O_z).
+\end{equation}
+To derive the benchmark, let $s=\Var(x)>0$, $t=\Var(p)$, $c=\Cov(x,p)$, and $\mu=\langle x\rangle$ for a Gaussian state, with symmetrized covariance $\Cov(A,B)=\langle\{\Delta A,\Delta B\}\rangle/2$. Gaussian third central moments vanish and the fourth position moment is $3s^2$. The variance is therefore
+\begin{equation}
+ \Var(O_z)=t+4z\mu c+4z^2\mu^2s+2z^2s^2.
+\end{equation}
+The terms follow from the symmetrized covariance of $p$ and $x^2$; the Weyl symbol of $O_z^2$ is $(p+zx^2)^2$. Optimizing $\mu$ gives $t-c^2/s+2z^2s^2$. The uncertainty relation $st-c^2\geq1/4$ gives
+\begin{equation}
+ \Var(O_z)\geq \frac1{4s}+2z^2s^2.
+\end{equation}
+Equality is attainable by a pure Gaussian state. The minimum over $s>0$ occurs at $s^3=1/(16z^2)$ and is
+\begin{equation}
+ \boxed{V_G(z)=\frac{3}{2^{5/3}}|z|^{2/3}.}
+\end{equation}
+A mixture cannot reduce this bound: for any ensemble, $\Var_{\sum_j w_j\rho_j}(O)=\sum_jw_j\Var_{\rho_j}(O)+\sum_jw_j(\langle O\rangle_j-\langle O\rangle)^2$. The second term is nonnegative. Thus $\xi_3<1$ witnesses quantum non-Gaussianity, whereas $\xi_3\geq1$ is inconclusive. The code uses $z=-1/\sqrt2$, for which $V_G=3/4$. The vacuum attains this bound without an additional squeeze. With full Gaussian optimization, the normalized minimum is independent of the chosen nonzero $z$: a canonical squeeze rescales the magnitude of $z$ along with the variance, and a $\pi$ rotation can reverse its sign up to an overall sign of the observable.
+
+\subsection{Reduction of the full Gaussian optimization}\label{sec:gaussian}
+Instead of constructing finite-dimensional Gaussian unitary matrices, the code transforms the observable. For any one-mode Gaussian unitary $U_G$, the quadratures transform by a real affine symplectic map. Write the rotated pair as
+\begin{equation}
+ Q_\theta=\hat x\cos\theta+\hat p\sin\theta,\qquad
+ P_\theta=-\hat x\sin\theta+\hat p\cos\theta,\qquad [Q_\theta,P_\theta]=i.
+\end{equation}
+Every real $2\times2$ symplectic matrix has determinant one. Its first row is a nonzero vector, so it can be written as $l^{-1}(\cos\theta,\sin\theta)$ with $l>0$. The determinant condition fixes the second row's component along $(-\sin\theta,\cos\theta)$ to $l$; the remaining parallel component $\beta$ is unrestricted. Adding displacements $d_x,d_p$ gives the general form
+\begin{equation}
+ \hat x'=Q_\theta/l+d_x,\qquad
+ \hat p'=lP_\theta+\beta Q_\theta+d_p.
+\end{equation}
+The chosen cubic observable transforms as
+\begin{align}
+ \hat p'-\frac{\hat x'^2}{\sqrt2}
+ &= lP_\theta+\left(\beta-\frac{\sqrt2d_x}{l}\right)Q_\theta
+    -\frac{Q_\theta^2}{\sqrt2 l^2}+d_p-\frac{d_x^2}{\sqrt2}.
+\end{align}
+Constants do not affect variance. The independent shear and position displacement appear only through their combined coefficient $b=\beta-\sqrt2d_x/l$, which spans all real numbers. Momentum displacement affects only the constant. As a result, optimization over the five real parameters of a general Gaussian unitary reduces exactly to
+\begin{equation}\label{eq:objective}
+ \boxed{\xi_3(\rho)=\frac43\min_{\substack{\theta\in[0,2\pi)\\l>0,\;b\in\mathbb R}}
+ \Var_\rho\left(lP_\theta+bQ_\theta-\frac{Q_\theta^2}{\sqrt2 l^2}\right).}
+\end{equation}
+This covers both rotations in a rotation--squeeze--rotation decomposition, as well as arbitrary squeezing and displacements. The shear parametrization is not an extra physical restriction. The angle in this optimization is an independent analysis parameter, unrelated to the recorded local-oscillator phases or the histogram phase grid.
+
+\subsection{Exact moments for a state in a truncated Fock space}
+Let the reconstructed state have support on Fock levels $0,\ldots,d-1$. The variance of a quadratic operator requires moments through degree four. Directly multiplying quadrature matrices truncated to size $d$ would omit contributions from virtual excursions above level $d-1$. The code instead constructs $\hat a,\hat x,\hat p$ in dimension $d+2$ and embeds the state with two zero-populated levels. For $d=12$ this working space contains levels 0 through 13.
+
+To see why two additional levels suffice, any polynomial $F$ of degree at most two in $\hat a,\hat a^\dagger$ maps a vector supported on the original $d$ levels into the enlarged space. Thus for such $F,G$ the original-space block of $F^\dagger G$ is obtained exactly by contracting the columns $F P_d$ and $G P_d$ in dimension $d+2$. This gives the exact infinite-dimensional moments for a state supported on the first $d$ levels, up to rounding. It is not a claim that the experimental state itself has no higher-photon contributions. No explicit truncated displacement, rotation, or squeeze unitary is required.
+
+The code first subtracts the mean position and momentum from the enlarged quadrature matrices. This is equivalent to an allowed phase-space displacement, improves numerical conditioning, and cannot change the fully optimized $\xi_3$. In the following, $x,p$ refer to these centered operators. The basis of five Hermitian operators is
+\begin{equation}
+ \bm F=\left(x,\;p,\;x^2,\;\tfrac12(xp+px),\;p^2\right).
+\end{equation}
+Define $\mu_a=\tr(\rho F_a)$ and the real symmetrized covariance matrix
+\begin{equation}\label{eq:cov}
+ \Gamma_{ab}=\frac12\tr\left[\rho(\Delta F_a\Delta F_b+\Delta F_b\Delta F_a)\right]
+ =\mathrm{Re}\,\tr(\rho\Delta F_a\Delta F_b),\quad
+ \Delta F_a=F_a-\mu_a\id.
+\end{equation}
+The $5\times5$ matrix $\Gamma$ is positive semidefinite for a physical state. If $T_a=(\Delta F_a)_{:,0:d}$, the last expression equals $\mathrm{Re}\,\tr(\rho T_a^\dagger T_b)$. This is implemented by
+\begin{lstlisting}
+means = np.einsum('ij,kji->k', rho, ops[:, :d, :d]).real
+centered = ops - means[:, None, None] * I
+cols = centered[:, :, :d]
+cov = np.einsum('ij,aki,bkj->ab', rho.T, cols.conj(), cols,
+                optimize=True).real
+cov = (cov + cov.T) / 2
+\end{lstlisting}
+The transpose \code{rho.T} gives the required index contraction $\sum_{ij}\rho_{ji}\sum_k(T_a)_{ki}^*(T_b)_{kj}$. The last step explicitly restores real symmetry. For any real coefficient vector $\bm u$,
+\begin{equation}
+ \Var_\rho(\bm u^T\bm F)=\bm u^T\Gamma\bm u,\qquad
+ \langle\bm u,\bm v\rangle_\Gamma=\bm u^T\Gamma\bm v.
+\end{equation}
+Consequently all subsequent evaluations of the objective can use only five-dimensional vectors, without further operator multiplications in the Fock basis.
+
+\subsection{Coefficient vectors and analytic elimination of the linear term}
+With $c=\cos\theta$ and $s=\sin\theta$, the coefficient vectors representing $Q_\theta$, $P_\theta$, and $Q_\theta^2$ are
+\begin{align}
+ \bm q&=(c,s,0,0,0)^T,\\
+ \bm p_\theta&=(-s,c,0,0,0)^T,\\
+ \bm q_2&=(0,0,c^2,2cs,s^2)^T.
+\end{align}
+The factor $2cs$ follows from the anticommutator in the fourth basis operator. The coefficient vector of the observable in Eq.~\eqref{eq:objective} is $l\bm p_\theta+b\bm q-\bm q_2/(\sqrt2 l^2)$.
+
+At fixed $\theta,l$, the variance is a quadratic function of $b$. Setting its derivative to zero gives
+\begin{equation}
+ b_{\rm opt}=-\frac{l\Cov(P_\theta,Q_\theta)-\Cov(Q_\theta^2,Q_\theta)/(\sqrt2 l^2)}{\Var(Q_\theta)}.
+\end{equation}
+Equivalently, remove the components of $\bm p_\theta$ and $\bm q_2$ parallel to $\bm q$ in the covariance inner product:
+\begin{align}
+ v_q&=\langle\bm q,\bm q\rangle_\Gamma,\\
+ \bm p_\perp&=\bm p_\theta-\frac{\langle\bm p_\theta,\bm q\rangle_\Gamma}{v_q}\bm q,\\
+ \bm q_{2\perp}&=\bm q_2-\frac{\langle\bm q_2,\bm q\rangle_\Gamma}{v_q}\bm q.
+\end{align}
+These are the arrays \code{p_res} and \code{q2_res} in the code. Since a physical finite-energy state has $v_q>0$, the elimination is well defined. It simultaneously accounts for arbitrary shear and the relevant displacement. The optimized coefficient vector becomes $l\bm p_\perp-\bm q_{2\perp}/(\sqrt2 l^2)$.
+
+\subsection{Analytic optimization of squeezing}
+Define the three real scalars (local to this objective, unrelated to the measurement matrix $A$)
+\begin{equation}
+ A=\langle\bm p_\perp,\bm p_\perp\rangle_\Gamma,\quad
+ B=\langle\bm q_{2\perp},\bm q_{2\perp}\rangle_\Gamma,\quad
+ C=\langle\bm p_\perp,\bm q_{2\perp}\rangle_\Gamma.
+\end{equation}
+The remaining variance is
+\begin{equation}
+ V(l;\theta)=A l^2-\frac{\sqrt2 C}{l}+\frac{B}{2l^4}.
+\end{equation}
+For normalizable physical states with finite moments, $A,B>0$. In particular $A$ is a residual quadrature variance constrained by the uncertainty relation; $B$ cannot vanish for a continuous position distribution of a normalizable state, since that would require $Q^2$ to equal a linear function of $Q$ up to a constant on its support. The derivative condition is
+\begin{equation}
+ \frac{\partial V}{\partial l}=2Al+\frac{\sqrt2 C}{l^2}-\frac{2B}{l^5}=0.
+\end{equation}
+Let $y=l^3>0$. The equation simplifies to
+\begin{equation}
+ 2Ay^2+\sqrt2 C y-2B=0.
+\end{equation}
+The product of its roots is $-B/A<0$, so there is exactly one positive root. The variance diverges at both ends of $l\in(0,\infty)$ and the positive stationary point is the global minimum in $l$. Denote $r=\sqrt{C^2+8AB}$. Two algebraically equivalent expressions are used to avoid cancellation for $C>0$:
+\begin{equation}\label{eq:root}
+ y_{\rm opt}=\begin{cases}
+ \dfrac{2\sqrt2 B}{r+C},&C\geq0,\\[2mm]
+ \dfrac{r-C}{2\sqrt2 A},&C<0,
+ \end{cases}\qquad l_{\rm opt}=\sqrt[3]{y_{\rm opt}}.
+\end{equation}
+The code evaluates the variance through the covariance quadratic form after substituting this root, instead of subtracting the individual terms of $V$ explicitly:
+\begin{lstlisting}
+root = np.sqrt(C*C + 8*A*B)
+y = np.where(C >= 0, 2*np.sqrt(2)*B/(root + C),
+             (root - C)/(2*np.sqrt(2)*A))
+l = np.cbrt(y)
+v = l[..., None]*p_res - q2_res/(np.sqrt(2)*l[..., None]**2)
+return inner(v, v) / (3/4)
+\end{lstlisting}
+The resulting function of $\theta$ already contains both analytical minimizations and the normalization by the Gaussian benchmark. The code assumes well-conditioned physical moments; it does not explicitly regularize $v_q,A,B$ or clip the covariance eigenvalues. The final metric is checked for finiteness.
+
+\subsection{Numerical optimization over the remaining angle}
+The remaining one-dimensional objective is $f(\theta)=4V(l_{\rm opt};\theta)/3$. The code evaluates it on the grid
+\begin{equation}
+ \theta_i=2\pi i/L,\qquad i=0,\ldots,L-1,\quad L=1440.
+\end{equation}
+The initial angular step is $2\pi/L=\pi/720$ rad, or $0.25^\circ$. Vectorized trigonometric functions, broadcasting and \code{np.einsum} evaluate all $L$ candidates in a single call to the objective. Periodic neighbor comparisons (\code{np.roll}) identify grid points no larger than either neighbor and strictly smaller than at least one. For each detected minimum the code calls \code{scipy.optimize.minimize_scalar} with the bounded method on $[\theta_i-\Delta\theta,\theta_i+\Delta\theta]$. The objective is periodic, so bounds extending outside $[0,2\pi)$ are valid. A flat objective is also handled by retaining the initial grid minimum.
+
+The returned $\xi_3$ is the smallest of the grid minimum and all successful refined objective values. The requested absolute angular tolerance is \code{xatol=1e-12} rad. It does not imply $10^{-12}$ absolute accuracy of $\xi_3$ or of the optimal angle; the scalar optimizer's floating-point termination criteria also apply. The finite angular search and local refinements are not a formal global-optimality certificate. The analytical optimizations, however, cover the unrestricted $b$ and positive $l$ domains exactly. The output is a scalar, not the optimizing Gaussian transformation itself.
+
+\subsection{Analytical reference values}
+The following reference values are useful for checking the formula independently of tomography. For a Fock state $\ket n$, $\Var(Q)=\Var(P)=n+1/2$, the third central moments vanish, and
+\begin{equation}
+ \langle Q^4\rangle=\tfrac34(2n^2+2n+1),\qquad
+ \Var(Q^2)=\tfrac12(n^2+n+1).
+\end{equation}
+Thus $A=n+1/2$, $B=(n^2+n+1)/2$, $C=0$, independent of the angle. The minimum is attained at $l^6=B/A$, giving
+\begin{equation}
+ \xi_3(\ket n)=2\left[(n+1/2)^2(n^2+n+1)/2\right]^{1/3}.
+\end{equation}
+In particular $\xi_3(\ket0)=1$ and $\xi_3(\ket1)=3$. These checks apply even if the state occupies the highest reconstructed Fock level, because the two extra operator levels prevent boundary artifacts in the fourth-order moments. Displaced or squeezed pure Gaussian states also have fully optimized $\xi_3=1$ in the infinite-dimensional model. A finite-dimensional approximation to such a state can deviate from this value.
+
+\section{Statistical evaluation of the MC ensemble}\label{sec:statistics}
+Let $F$ denote any one of the five scalar characteristics. The original experimental estimate is $f_{\rm exp}=F(\rho_{\rm exp})$, and the synthetic estimates are $f_b=F(\rho_b^*)$, $b=1,\ldots,B$. The metrics are evaluated individually before statistical summarization: the code does not average the density matrices and then evaluate nonlinear functions of that average.
+
+\subsection{Mean, sample standard deviation and standard error}
+The MC mean and the sample standard deviation are
+\begin{equation}
+ \bar f=\frac1B\sum_{b=1}^B f_b,\qquad
+ s_f=\sqrt{\frac1{B-1}\sum_{b=1}^B(f_b-\bar f)^2}.
+\end{equation}
+They are obtained by \code{values.mean(axis=0)} and \code{values.std(axis=0, ddof=1)}. The denominator $B-1$ is used for the sample variance. The MC SD estimates the spread of reconstructed metric values for repeated draws under the fitted histogram model. The reported MC SEM is
+\begin{equation}
+ \mathrm{SEM}=s_f/\sqrt B,
+\end{equation}
+which estimates the numerical Monte Carlo uncertainty of the ensemble mean, conditional on the histogram model. It is not the uncertainty of the experimental estimate. For $B=200$, SEM is smaller than SD by a factor $\sqrt{200}\simeq14.14$. The code also reports $\bar f-f_{\rm exp}$ in the column \code{MC-exp}; this difference measures the displacement between the simulated ensemble mean and the unbinned experiment, not a known bias relative to the true quantum state.
+
+\subsection{Median and 15th/85th percentiles}
+Let $f_{(0)}\leq\cdots\leq f_{(B-1)}$ be the sorted estimates. NumPy's default linear quantile estimator uses $h=(B-1)q$, $k=\lfloor h\rfloor$ and $u=h-k$, yielding
+\begin{equation}
+ \widehat Q_q=(1-u)f_{(k)}+u f_{(k+1)}
+\end{equation}
+for $0\leq h<B-1$; the right endpoint is $f_{(B-1)}$. The code calculates
+\begin{equation}
+ (q_{15},m,q_{85})=(\widehat Q_{0.15},\widehat Q_{0.50},\widehat Q_{0.85})
+\end{equation}
+using \code{np.quantile(values, [Q_LOW, 0.5, Q_HIGH], axis=0)}. These are computed separately for each characteristic. For $B=200$, the zero-based interpolation positions are $29.85$, $99.5$ and $169.15$. The endpoints define an empirical central 70\% percentile interval; they allow asymmetric uncertainty estimates, with no Gaussian assumption. If the underlying distribution were normal, its 15th and 85th percentiles would be approximately $\mu\mp1.03643\sigma$.
+
+A median-centered presentation is $m_{-(m-q_{15})}^{+(q_{85}-m)}$. Alternatively the original experimental value and the absolute percentile endpoints can be stated separately. The source code reports both raw and MC estimates, and does not choose a plotting convention or shift the percentile endpoints to the experimental value. In particular it does not guarantee that the original estimate lies within the interval. The interval describes the fitted histogram bootstrap distribution; it is not independently calibrated for frequentist coverage of the unknown true value. No bias correction or additional confidence-level calibration is applied.
+
+\section{Implementation, memory layout and parallel execution}\label{sec:implementation}
+\subsection{Software and compiled numerical operations}
+The script is written in Python and uses NumPy, SciPy and QuTiP for numerical operations. The Python interpreter handles the high-level loops, data management, reconstruction iterations and scheduling. Array arithmetic, broadcasting, reductions, transcendental functions and tensor contractions invoke optimized numerical kernels provided by NumPy; matrix products and Hermitian eigensolvers can use compiled BLAS/LAPACK routines supplied by the installed numerical libraries. SciPy supplies the histogram distribution, trapezoidal integration, binomial coefficients and bounded scalar minimization; QuTiP evaluates Wigner functions using its Clenshaw implementation.
+
+There is no custom C/C++ extension, Cython compilation, Numba JIT compilation, GPU kernel or just-in-time compilation of the ML loop in this script. The speedup comes from moving operations on many samples into already compiled numerical library routines, not from compiling the entire Python program. The actual BLAS backend, SIMD support, library versions and processor architecture depend on the installation.
+
+\subsection{Vectorization and computational scaling}
+The Hermite recurrence runs over $d$ levels, but each operation updates all $N$ samples. The loss accumulation runs over $d$ possible lost-photon numbers and uses broadcasting over $N$ samples and the relevant Fock-index block. Thus it avoids Python loops over individual samples or matrix elements. The total number of real terms accumulated across the loss blocks scales as
+\begin{equation}
+ N\sum_{k=0}^{d-1}(d-k)^2=N\,\frac{d(d+1)(2d+1)}6=O(Nd^3).
+\end{equation}
+The loss table is built once on module initialization. For each reconstruction the full sample-dependent POVM is constructed once, packed into real coordinates and discarded as a complex temporary. The packed matrix and its contiguous transpose are reused at every iteration; the POVM is not recomputed in the iterative loop. Storing both orientations avoids relying on a strided transpose in repeated matrix--vector products. This trades memory for efficient access; the exact speedup depends on the BLAS implementation.
+
+Each ML iteration uses two real matrix--vector products with $Nd^2$ elements, an $O(N)$ reciprocal, small $d\times d$ complex matrix multiplications, and coordinate conversion. Its dominant operation count is typically $O(Nd^2+d^3)$, rather than repeated construction of measurement matrices. For the SPACS example $N=4000,d=12$, the numerical array sizes are:
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}\toprule
+Array & Shape & Storage (MB)\\\midrule
+Hermite values & $4000\times12$ & 0.384\\
+Loss coefficients & $12\times12\times12$ & 0.0138\\
+Complex POVM temporary & $4000\times12\times12$ & 9.216\\
+Packed $A$ & $4000\times144$ & 4.608\\
+Contiguous $A^T$ & $144\times4000$ & 4.608\\
+One density matrix & $12\times12$ & 0.00230\\
+Real Wigner array & $601\times601$ & 2.890\\\bottomrule
+\end{tabular}
+\end{center}
+Here MB denotes $10^6$ bytes; real entries use eight bytes and complex entries sixteen. The table counts only the named array buffers, not broadcasting temporaries, Python/SciPy/QuTiP allocations, BLAS workspaces or total resident memory. The two persistent likelihood matrices together occupy about 9.216 MB per active reconstruction in this example. The covariance approach to cubic squeezing uses small matrix contractions and vectorized evaluations of five-dimensional vectors at 1440 angles, followed by scalar refinements. It avoids repeated large Fock-space Gaussian transformations.
+
+\subsection{Process-level parallelization}
+There are two distinct acceleration mechanisms: within a reconstruction, vectorization is used on one worker process; across reconstructions, independent tasks are executed concurrently using \code{concurrent.futures.ProcessPoolExecutor}. The original reconstruction and histogram construction are performed in the parent process. The parent generates the synthetic quadrature arrays sequentially. The worker initializer stores the common binned phase array as \code{worker_theta}. Each task consists of the MC index and one new quadrature array; it performs the entire POVM evaluation, iterative reconstruction, state analysis and diagnostics calculation independently.
+\begin{lstlisting}
+context = get_context("fork" if sys.platform.startswith("linux")
+                      else "spawn")
+with ProcessPoolExecutor(max_workers=N_WORKERS, mp_context=context,
+                         initializer=init_worker,
+                         initargs=(binned_theta,)) as pool:
+    for k, (rho, value, diag) in enumerate(pool.map(
+            run_mc, generate_samples(x, groups), chunksize=1)):
+        rho_mc[k], values[k], diagnostics[k] = rho, value, diag
+\end{lstlisting}
+On Linux the start method is explicitly \code{fork}; elsewhere it is \code{spawn}. With fork, inherited read-only memory can be shared initially through copy-on-write. With spawn, a fresh interpreter imports the module. Each task constructs its own sample-dependent likelihood matrices. The main guard prevents recursive execution on spawned workers. The map uses chunks of one realization and returns results in input order even if tasks complete out of order. Thus the association between each realization index and saved density matrix is preserved. There is no synchronization of ML iterations between workers and no shared optimization state. Communication is limited primarily to passing the input task and returning the density matrix, five metrics, and six diagnostics.
+
+At most 24 worker tasks run at once with the supplied configuration. Actual CPU scheduling, affinity, available cores, memory bandwidth, and run time depend on the cluster allocation. No CPU affinity is set explicitly. The parent process can also use CPU time while sampling or handling results. \code{pool.map} may submit tasks ahead of execution; the generator does not guarantee that only 24 quadrature arrays are queued.
+
+\subsection{Thread limits and cluster environment}
+The following environment variables are assigned the string \code{"1"} before importing numerical libraries:
+\begin{lstlisting}
+for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                 "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
+                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS",
+                 "NUMBA_NUM_THREADS"):
+    os.environ[variable] = "1"
+os.environ.setdefault("MPLBACKEND", "Agg")
+\end{lstlisting}
+The thread limits are intended to prevent numerical-library thread oversubscription when many worker processes run concurrently. They do not themselves create worker processes, compile code, or guarantee affinity. Subject to the installed libraries honoring these variables, the numerical work in each process is single-threaded; SIMD instructions can still be used. The NumExpr and Numba settings are precautionary and do not imply that either is explicitly invoked in this script. The Matplotlib setting selects the noninteractive Agg backend unless a backend is already configured, allowing QuTiP imports on a headless cluster. It has no effect on the calculated Wigner array or the other numerical results.
+
+\subsection{Precision, determinism and performance}
+The measurement data, Hermite functions, real packed matrices, covariance matrix and statistics use double-precision real arithmetic; density matrices and phase factors use double-precision complex arithmetic. The requested convergence and angle tolerances are distinct from machine precision. No extended-precision arithmetic is employed. The seed fixes the synthetic data sequence for a given input and compatible NumPy/SciPy random-number and histogram implementation. Changing the worker count alone should not change which synthetic quadratures are assigned to a realization. Bitwise equality across software versions or processor architectures is not guaranteed. The script does not log the library versions automatically, so they should be retained separately if exact computational provenance is needed.
+
+\section{Running the program and interpreting its outputs}
+The dependencies are Python, NumPy, SciPy and QuTiP (with compatible versions). For example, from a Python environment with those packages installed, run from the project directory:
+\begin{lstlisting}[language={}]
+python -u homodyne_tomo_mc.py
+\end{lstlisting}
+The \code{-u} switch requests unbuffered Python output; it does not change the calculation. The required project layout and the generated files for each input stem are:
+\begin{lstlisting}[language={}]
+homodyne_tomo_mc.py
+data/<stem>.npy
+results/<stem>.log
+results/<stem>_exp.npy
+results/<stem>_MC.npy
+\end{lstlisting}
+The original state file has shape $(d,d)$ and the MC file $(B,d,d)$, both complex128. For the default parameters the MC shape is $(200,12,12)$. The script does not save individual synthetic quadratures, histograms, Wigner arrays or per-realization metric arrays; the matrices and aggregate log are the persistent results. Individual metrics can be recomputed from the stored matrices with the same analysis settings. The input files are never modified.
+
+The log gives the dataset path, sample size, number of realizations and workers, start method, reconstruction parameters, measured phase range, phase width and bin occupancy statistics, quadrature-bin mode, Wigner grid and cubic optimization settings. It then prints a table containing the original value, MC mean, SD, SEM and MC-minus-experiment for each of the five metrics; a second table contains the 15th percentile, MC median and 85th percentile; a third table contains the six convergence and physicality diagnostics described in Sec.~\ref{sec:checks}. Finally, it gives the paths of the saved matrices and the elapsed wall-clock time for the dataset. Messages go to standard output and a per-file log opened in write mode. Existing output files with the same stem may be overwritten. There is no per-realization progress printout or checkpointing.
+
+\subsection{Interpretation of the numerical results}
+The reported physicality and iteration checks establish that every successfully completed reconstruction passed the implemented tolerances. The log-likelihood gap quantifies numerical optimality in the chosen model. The statistical summaries describe fluctuations of the five characteristics under the conditional histogram bootstrap. Numerical convergence, statistical uncertainty and systematic uncertainty are distinct: the Fock-space dimension, fixed detection efficiency and quadrature calibration are assumptions of the estimation, the Wigner grid and angular search have finite resolution, and the histogram model approximates the measured quadrature distribution. None of these systematic components is varied or independently calibrated by the final program. This documentation describes the actual procedure rather than claiming that the MC percentile interval covers all such sources of error.
+
+\subsection{Targeted implementation checks}
+The supplied final source was checked directly using NumPy 2.3.5 and SciPy 1.17.0. The numerical results below are small verification tests, not experimental MC results. QuTiP was not needed for these tests; its import was omitted in the test harness, and the functions under test were otherwise executed from the supplied source. The program itself was not edited.
+
+For $d=12$ and $\eta=0.57$, integrating the effective POVM at $\theta=0.87$ rad by 24-point Gauss--Hermite quadrature gave a maximum absolute elementwise error from the identity of $1.55\times10^{-15}$. For the state $(\ket0+i\ket1)/\sqrt2$ at phase $\pi/2$, the integrated detected mean was $0.5338539126015656$, agreeing with $+\sqrt{\eta/2}$ and confirming the implemented phase sign. The packed probability calculation agreed with direct complex trace evaluation to within $1.39\times10^{-16}$ in a 100-sample test. The cubic squeezing of Fock states $\ket0,\ket1,\ket{11}$ was $1$, $3$, and $41.2827960794$, respectively, agreeing with the analytical expression in Sec.~\ref{sec:cubic} to within $2.2\times10^{-14}$.
+
+Two synthetic SPACS datasets in each quadrature-bin mode (\code{"auto"} and integer 20) retained all 4000 observations and the 25-per-bin occupancy, with finite synthetic quadratures. A separate small reconstruction test with $d=3$, $N=500$ synthetic vacuum-distributed quadratures and $\eta=0.57$ reached the squared-distance tolerance $10^{-16}$ after 477 updates. Its final squared distance was $9.78\times10^{-17}$, log-likelihood gap bound $1.31\times10^{-6}$, minimum eigenvalue $1.37\times10^{-13}$ and trace error zero at the displayed precision. These checks do not constitute a complete rerun of the 200-realization experiment or an independent validation of QuTiP's Wigner implementation.
+
+\clearpage
+\begin{thebibliography}{99}\small\raggedright
+\bibitem{jezek} M. Je\v zek, J. Fiur\'a\v sek, and Z. Hradil, ``Quantum inference of states and processes,'' \emph{Phys. Rev. A} \textbf{68}, 012305 (2003). \href{https://doi.org/10.1103/PhysRevA.68.012305}{doi:10.1103/PhysRevA.68.012305}.
+\bibitem{lvovsky} A. I. Lvovsky, ``Iterative maximum-likelihood reconstruction in quantum homodyne tomography,'' \emph{J. Opt. B: Quantum Semiclass. Opt.} \textbf{6}, S556--S559 (2004). \href{https://doi.org/10.1088/1464-4266/6/6/014}{doi:10.1088/1464-4266/6/6/014}; \href{https://arxiv.org/abs/quant-ph/0311097}{arXiv:quant-ph/0311097}.
+\bibitem{diluted} J. \v Reh\'a\v cek, Z. Hradil, E. Knill, and A. I. Lvovsky, ``Diluted maximum-likelihood algorithm for quantum tomography,'' \emph{Phys. Rev. A} \textbf{75}, 042108 (2007). \href{https://doi.org/10.1103/PhysRevA.75.042108}{doi:10.1103/PhysRevA.75.042108}.
+\bibitem{glancy} S. Glancy, E. Knill, and M. Girard, ``Gradient-based stopping rules for maximum-likelihood quantum-state tomography,'' \emph{New J. Phys.} \textbf{14}, 095017 (2012). \href{https://doi.org/10.1088/1367-2630/14/9/095017}{doi:10.1088/1367-2630/14/9/095017}.
+\bibitem{kala} V. Kala, J. Fadrn\'y, M. Neset, J. B\'ilek, P. Marek, and M. Je\v zek, ``Genuine continuous quantumness,'' \emph{npj Quantum Information} (2026). \href{https://doi.org/10.1038/s41534-026-01389-7}{doi:10.1038/s41534-026-01389-7}. Equations were consulted in the accessible preprint \href{https://arxiv.org/abs/2503.07574}{arXiv:2503.07574}, especially Eqs.~(3)--(5) and (8)--(12). Associated code: \url{https://github.com/FadrnyJ/Genuine_quantumness/}.
+\bibitem{numpyhist} NumPy documentation, \code{numpy.histogram_bin_edges} and \code{numpy.histogram}. \url{https://numpy.org/doc/stable/reference/generated/numpy.histogram_bin_edges.html}.
+\bibitem{numpyimpl} NumPy source, automatic bin-width selection, \code{_hist_bin_auto}. \url{https://github.com/numpy/numpy/blob/main/numpy/lib/_histograms_impl.py}.
+\bibitem{scipyhist} SciPy documentation, \code{scipy.stats.rv_histogram}. \url{https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.rv_histogram.html}.
+\bibitem{qutipwigner} QuTiP documentation, Wigner-function evaluation and phase-space scaling. \url{https://qutip.readthedocs.io/en/stable/_modules/qutip/wigner.html}.
+\end{thebibliography}
+\end{document}

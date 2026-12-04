@@ -1,0 +1,5 @@
+# Direct numerical and plotting dependencies (cluster versions).
+numpy==2.5.5
+scipy==1.18.1
+qutip==5.3.1
+matplotlib==3.11.2
