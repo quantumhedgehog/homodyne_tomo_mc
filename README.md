@@ -84,7 +84,7 @@ See [the technical documentation](documentation/homodyne_tomo_mc.pdf) for the lo
 - A. I. Lvovsky, *Iterative maximum-likelihood reconstruction in quantum homodyne tomography*, J. Opt. B 6, S556 (2004), [DOI](https://doi.org/10.1088/1464-4266/6/6/014).
 - V. Kala et al., *Genuine continuous quantumness*, npj Quantum Information (2026), [DOI](https://doi.org/10.1038/s41534-026-01389-7).
 
-## relevant GitHub repositories
+## Relevant GitHub repositories
 
 - J. Fadrný,[PACs-preparation](https://github.com/FadrnyJ/PACs-preparation)
 - J. Fadrný, [Genuine_quantumness](https://github.com/FadrnyJ/Genuine_quantumness)
