@@ -1,4 +1,4 @@
-"""Phase-stratified histogram bootstrap of homodyne quadratures.
+"""Quantum homodyne tomography and phase-stratified histogram bootstrap of homodyne quadratures.
 
 Input: ./data/<stem>.npy, columns (phase in rad, quadrature).
 Output: ./results/<stem>.log, <stem>_MC.npy, <stem>_exp.npy.
