@@ -1,4 +1,4 @@
-# Homodyne tomography with histogram-bootstrap uncertainties
+# Fast quantum homodyne tomography with histogram-bootstrap uncertainties
 
 A phase-stratified histogram bootstrap for estimating statistical uncertainties in optical quantum-state tomography from homodyne tomography data. The example uses homodyne measurements of a single-photon-added coherent state (SPACS) originally published in Fadrny et al., Experimental preparation of multiphoton-added coherent states of light, npj Quantum Information 10, 89 (2024). The method reconstructs the state by maximum likelihood with a known detection efficiency and evaluates nonlinear squeezing as in Kala et al., Genuine continuous quantumness, npj Quantum Information (2026) and other state characteristics from the experimental and Monte Carlo (MC) density matrices.
 
