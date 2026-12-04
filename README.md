@@ -1,6 +1,6 @@
 # Fast quantum homodyne tomography with histogram-bootstrap uncertainties
 
-A phase-stratified histogram bootstrap for estimating statistical uncertainties in optical quantum-state tomography from homodyne tomography data. The example uses homodyne measurements of a single-photon-added coherent state (SPACS) originally published in Fadrny et al., Experimental preparation of multiphoton-added coherent states of light, npj Quantum Information 10, 89 (2024). The method reconstructs the state by maximum likelihood with a known detection efficiency and evaluates cubic nonlinear squeezing as in Kala et al., Genuine continuous quantumness, npj Quantum Information (2026) and other state characteristics from the experimental and Monte Carlo (MC) density matrices.
+A phase-stratified histogram bootstrap for estimating statistical uncertainties in optical quantum-state tomography from homodyne tomography data. The example uses homodyne measurements of a single-photon-added coherent state (SPACS) originally published in Fadrný et al., Experimental preparation of multiphoton-added coherent states of light, npj Quantum Information 10, 89 (2024). The method reconstructs the state by maximum likelihood with a known detection efficiency and evaluates cubic nonlinear squeezing as in Kala et al., Genuine continuous quantumness, npj Quantum Information (2026) and other state characteristics from the experimental and Monte Carlo (MC) density matrices.
 
 ## Example dataset
 
@@ -83,6 +83,11 @@ See [the technical documentation](documentation/homodyne_tomo_mc.pdf) for the lo
 - M. Ježek, J. Fiurášek, and Z. Hradil, *Quantum inference of states and processes*, Phys. Rev. A 68, 012305 (2003), [DOI](https://doi.org/10.1103/PhysRevA.68.012305).
 - A. I. Lvovsky, *Iterative maximum-likelihood reconstruction in quantum homodyne tomography*, J. Opt. B 6, S556 (2004), [DOI](https://doi.org/10.1088/1464-4266/6/6/014).
 - V. Kala et al., *Genuine continuous quantumness*, npj Quantum Information (2026), [DOI](https://doi.org/10.1038/s41534-026-01389-7).
+
+## relevant GitHub repositories
+
+- J. Fadrný,[PACs-preparation](https://github.com/FadrnyJ/PACs-preparation)
+- J. Fadrný, [Genuine_quantumness](https://github.com/FadrnyJ/Genuine_quantumness)
 
 ## Tested computational environment
 
