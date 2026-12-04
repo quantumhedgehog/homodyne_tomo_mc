@@ -86,7 +86,7 @@ See [the technical documentation](documentation/homodyne_tomo_mc.pdf) for the lo
 
 ## Relevant GitHub repositories
 
-- J. Fadrný,[PACs-preparation](https://github.com/FadrnyJ/PACs-preparation)
+- J. Fadrný, [PACs-preparation](https://github.com/FadrnyJ/PACs-preparation)
 - J. Fadrný, [Genuine_quantumness](https://github.com/FadrnyJ/Genuine_quantumness)
 
 ## Tested computational environment
